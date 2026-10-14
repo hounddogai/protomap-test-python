@@ -1,0 +1,3 @@
+"""The scheduled view assignment records of semantic's view work, and the rules, stores, and calculations around
+them.
+"""

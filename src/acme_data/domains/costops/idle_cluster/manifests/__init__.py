@@ -1,0 +1,3 @@
+"""The idle cluster manifest records of costops's idle cluster work, and the rules, stores, and calculations around
+them.
+"""

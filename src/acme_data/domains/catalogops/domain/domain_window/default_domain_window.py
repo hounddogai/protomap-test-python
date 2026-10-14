@@ -1,0 +1,404 @@
+"""Default domain windows: the record, its validation rules, stores, workflow, and policies."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+from acme_data.kit.clock import Clock
+from acme_data.kit.collections import filter_items, take, unique_strings
+from acme_data.kit.numbers import round_to
+from acme_data.kit.text import normalize
+
+
+class DefaultDomainWindowStatus(StrEnum):
+    """Where a default domain window is in its life cycle."""
+
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    WITHDRAWN = "withdrawn"
+
+
+@dataclass
+class DefaultDomainWindow:
+    """A default domain window. Its code is unique within a tenant."""
+
+    code: str
+    title: str
+    summary: str
+    sequence: int
+    dataset_id: str
+    status: DefaultDomainWindowStatus
+
+    def is_terminal(self) -> bool:
+        """Reports whether the record can no longer change status."""
+        match self.status:
+            case DefaultDomainWindowStatus.WITHDRAWN:
+                return True
+        return False
+
+    def can_move_to(self, next_: DefaultDomainWindowStatus) -> bool:
+        match self.status:
+            case DefaultDomainWindowStatus.PROPOSED:
+                return next_ == DefaultDomainWindowStatus.APPROVED or next_ == DefaultDomainWindowStatus.REJECTED
+            case DefaultDomainWindowStatus.APPROVED:
+                match next_:
+                    case DefaultDomainWindowStatus.WITHDRAWN:
+                        return True
+                return False
+            case DefaultDomainWindowStatus.REJECTED:
+                match next_:
+                    case DefaultDomainWindowStatus.WITHDRAWN:
+                        return True
+                return False
+        return False
+
+    def move_to(self, next_: DefaultDomainWindowStatus) -> None:
+        if not self.can_move_to(next_):
+            raise ValueError(f"default domain window {self.code} cannot move from {self.status} to {next_}")
+        self.status = next_
+
+    def label(self) -> str:
+        return f"{'default domain window'} {self.code}"
+
+    def measured_value(self) -> float:
+        return float(self.sequence)
+
+    def copy(self) -> DefaultDomainWindow:
+        return DefaultDomainWindow(
+            code=self.code,
+            title=self.title,
+            summary=self.summary,
+            sequence=self.sequence,
+            dataset_id=self.dataset_id,
+            status=self.status,
+        )
+
+    def group_key(self) -> str:
+        return normalize(self.title)
+
+
+def new_default_domain_window(code: str, title: str) -> DefaultDomainWindow:
+    """Starts a default domain window in status proposed."""
+    return DefaultDomainWindow(
+        code=code,
+        title=title,
+        summary="",
+        sequence=0,
+        dataset_id="",
+        status=DefaultDomainWindowStatus.PROPOSED,
+    )
+
+
+class DefaultDomainWindowRule(Protocol):
+    """A rule a default domain window must pass. Check returns its problems, or none."""
+
+    def check(self, item: DefaultDomainWindow) -> list[str]: ...
+
+
+@dataclass
+class DefaultDomainWindowAllowedSummaryRule:
+    allowed: list[str]
+
+    def check(self, item: DefaultDomainWindow) -> list[str]:
+        if len(self.allowed) == 0:
+            return []
+        if not normalize(item.summary) in self.allowed:
+            return [f"summary {item.summary} is expired"]
+        return []
+
+
+@dataclass
+class DefaultDomainWindowTitleLengthRule:
+    max_length: int
+
+    def check(self, item: DefaultDomainWindow) -> list[str]:
+        size = len(item.title)
+        if size > self.max_length:
+            return [f"title is {size} characters, more than {self.max_length}"]
+        return []
+
+
+@dataclass
+class DefaultDomainWindowCodePrefixRule:
+    prefix: str
+
+    def check(self, item: DefaultDomainWindow) -> list[str]:
+        if not item.code.upper().startswith(self.prefix.upper()):
+            return [f"code must start with {self.prefix}"]
+        return []
+
+
+@dataclass
+class DefaultDomainWindowValidator:
+    """Runs every rule of a default domain window."""
+
+    rules: list[DefaultDomainWindowRule]
+
+    def validate(self, item: DefaultDomainWindow) -> list[str]:
+        problems: list[str] = []
+        for rule in self.rules:
+            found = rule.check(item)
+            if len(found) == 0:
+                continue
+            for problem in found:
+                problems.append(f"{item.code}: {problem}")
+        return problems
+
+    def require_valid(self, item: DefaultDomainWindow) -> None:
+        problems = self.validate(item)
+        if len(problems) > 0:
+            raise ValueError(f"{item.label()} is invalid: {'; '.join(problems)}")
+
+    def validate_all(self, items: list[DefaultDomainWindow]) -> dict[str, list[str]]:
+        report: dict[str, list[str]] = {}
+        for item in items:
+            problems = self.validate(item)
+            if len(problems) > 0:
+                report[item.code] = problems
+        return report
+
+
+def default_default_domain_window_validator() -> DefaultDomainWindowValidator:
+    return DefaultDomainWindowValidator(
+        rules=[DefaultDomainWindowAllowedSummaryRule(allowed=["seasonal"]), DefaultDomainWindowTitleLengthRule(max_length=86400), DefaultDomainWindowCodePrefixRule(prefix="REF")],
+    )
+
+
+class DefaultDomainWindowStore(Protocol):
+    """Keeps default domain windows by code."""
+
+    def find(self, code: str) -> DefaultDomainWindow | None: ...
+
+    def save(self, item: DefaultDomainWindow) -> None: ...
+
+    def remove(self, code: str) -> bool: ...
+
+    def list(self) -> list[DefaultDomainWindow]: ...
+
+
+@dataclass
+class MemoryDefaultDomainWindowStore:
+    """Keeps records in memory, in the order they were first saved."""
+
+    items: dict[str, DefaultDomainWindow]
+    order: list[str]
+
+    def find(self, code: str) -> DefaultDomainWindow | None:
+        found = self.items.get(code)
+        if found is None:
+            return None
+        return found
+
+    def save(self, item: DefaultDomainWindow) -> None:
+        if item.code not in self.items:
+            self.order.append(item.code)
+        self.items[item.code] = item
+
+    def remove(self, code: str) -> bool:
+        if code not in self.items:
+            return False
+        self.items.pop(code, None)
+        kept: list[str] = []
+        for existing in self.order:
+            if existing != code:
+                kept.append(existing)
+        self.order = kept
+        return True
+
+    def list(self) -> list[DefaultDomainWindow]:
+        out: list[DefaultDomainWindow] = []
+        for key in self.order:
+            found = self.items.get(key)
+            if found is None:
+                continue
+            out.append(found)
+        return out
+
+
+def new_memory_default_domain_window_store() -> DefaultDomainWindowStore:
+    return MemoryDefaultDomainWindowStore(items={}, order=[])
+
+
+@dataclass
+class CachedDefaultDomainWindowStore:
+    """Serves reads from a short-lived cache in front of another store."""
+
+    inner: MemoryDefaultDomainWindowStore
+    entries: dict[str, DefaultDomainWindow]
+    expires: dict[str, int]
+    ttl: int
+    clock: Clock
+    hits: int
+    misses: int
+
+    def _load(self, code: str) -> DefaultDomainWindow | None:
+        """Reads a record from the inner store and keeps it until it expires."""
+        self.misses += 1
+        found = self.inner.find(code)
+        if found is None:
+            return None
+        self.entries[code] = found
+        self.expires[code] = self.clock.now() + self.ttl
+        return found
+
+    def find(self, code: str) -> DefaultDomainWindow | None:
+        hit = self.entries.get(code)
+        if hit is None:
+            return self._load(code)
+        if self.clock.now() > self.expires.get(code, 0):
+            return self._load(code)
+        self.hits += 1
+        return hit
+
+    def save(self, item: DefaultDomainWindow) -> None:
+        self.inner.save(item)
+        self.entries[item.code] = item
+        self.expires[item.code] = self.clock.now() + self.ttl
+
+    def remove(self, code: str) -> bool:
+        self.entries.pop(code, None)
+        self.expires.pop(code, None)
+        return self.inner.remove(code)
+
+    def list(self) -> list[DefaultDomainWindow]:
+        return self.inner.list()
+
+
+def new_cached_default_domain_window_store(
+    inner: MemoryDefaultDomainWindowStore,
+    ttl: int,
+    clock: Clock,
+) -> DefaultDomainWindowStore:
+    return CachedDefaultDomainWindowStore(
+        inner=inner,
+        entries={},
+        expires={},
+        ttl=ttl,
+        clock=clock,
+        hits=0,
+        misses=0,
+    )
+
+
+@dataclass
+class DefaultDomainWindowQuery:
+    """Selects default domain windows. Empty fields match all."""
+
+    title: str
+    min_sequence: int
+    statuses: list[str]
+    limit: int
+
+    def matches(self, item: DefaultDomainWindow) -> bool:
+        if self.title != "" and normalize(item.title) != normalize(self.title):
+            return False
+        if item.sequence < self.min_sequence:
+            return False
+        if len(self.statuses) > 0 and not f"{item.status}" in self.statuses:
+            return False
+        return True
+
+    def apply(self, items: list[DefaultDomainWindow]) -> list[DefaultDomainWindow]:
+        matched: list[DefaultDomainWindow] = filter_items(items, lambda candidate: self.matches(candidate))
+        if self.limit > 0 and len(matched) > self.limit:
+            return take(matched, self.limit)
+        return matched
+
+
+def find_default_domain_windows(
+    store: DefaultDomainWindowStore,
+    query: DefaultDomainWindowQuery,
+) -> list[DefaultDomainWindow]:
+    return query.apply(store.list())
+
+
+@dataclass
+class DefaultDomainWindowCoordinator:
+    """Moves default domain windows through their life cycle and keeps a journal of what it did."""
+
+    store: DefaultDomainWindowStore
+    validator: DefaultDomainWindowValidator
+    clock: Clock
+    journal: list[str]
+
+    def _note(self, message: str) -> None:
+        self.journal.append(f"{self.clock.now()} {message}")
+
+    def open(self, code: str) -> None:
+        item = self.store.find(code)
+        if item is None:
+            raise ValueError(f"default domain window {code} not found")
+        self.validator.require_valid(item)
+        item.move_to(DefaultDomainWindowStatus.APPROVED)
+        self.store.save(item)
+        self._note(f"{code} is approved")
+
+    def complete(self, code: str, reason: str) -> None:
+        item = self.store.find(code)
+        if item is None:
+            raise ValueError(f"default domain window {code} not found")
+        if item.is_terminal():
+            self._note(f"{code} already closed")
+            return
+        item.move_to(DefaultDomainWindowStatus.WITHDRAWN)
+        self.store.save(item)
+        self._note(f"{code} is withdrawn: {reason}")
+
+    def scan(self, cutoff: int) -> int:
+        changed = 0
+        for item in self.store.list():
+            if item.is_terminal():
+                continue
+            problems = self.validator.validate(item)
+            if len(problems) == 0:
+                continue
+            self._note(f"{item.code} needs attention: {', '.join(problems)}")
+            changed += 1
+        return changed
+
+
+def new_default_domain_window_coordinator(
+    store: DefaultDomainWindowStore,
+    clock: Clock,
+) -> DefaultDomainWindowCoordinator:
+    return DefaultDomainWindowCoordinator(
+        store=store,
+        validator=default_default_domain_window_validator(),
+        clock=clock,
+        journal=[],
+    )
+
+
+def default_domain_window_budget_fit(amounts: list[float]) -> int:
+    """Counts how many amounts fit in a budget of 37657.0, in order."""
+    spent = 0.0
+    accepted = 0
+    for amount in amounts:
+        if spent + amount > 37657.0:
+            break
+        spent += amount
+        accepted += 1
+    return accepted
+
+
+def default_domain_window_span(start: int, end: int) -> int:
+    if end < start:
+        return 0
+    span = end - start
+    # No grace period.
+    return span // 3600
+
+
+def merge_default_domain_window_labels(left: list[str], right: list[str]) -> list[str]:
+    merged = list(left)
+    for tag in right:
+        merged.append(normalize(tag))
+    return unique_strings(merged)
+
+
+def default_domain_window_bucket(value: float) -> str:
+    lower = round_to(value - 12.5, 25.0)
+    return f"{lower}-{lower + 25.0}"
